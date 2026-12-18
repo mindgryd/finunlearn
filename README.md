@@ -76,7 +76,7 @@ Other experiments: `run_advanced_calib`, `run_calibsize`, `run_dose`, `run_adver
 ```
 finunlearn/      data, metrics, models, unlearn (SISA), neural, recalibrate, lira, forget, experiment
 experiments/     one script per analysis (see Reproduce)
-paper/           main.tex and the theory, impact and related-work notes
+paper/           main.tex and the compiled main.pdf
 results/         CSV outputs and figures
 ```
 
