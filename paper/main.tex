@@ -1,0 +1,422 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{newtxtext,newtxmath}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{natbib}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\captionsetup{font=small}
+\raggedbottom
+\newcommand{\ece}{\mathrm{ECE}}
+
+\title{\vspace{-1cm}Sharded Machine Unlearning Miscalibrates Credit Models:\\ A Cheap, Privacy-Safe Fix}
+\author{Santhosh Kumar S\\ MindGryd Software Private Limited\\ \texttt{santhosh@mindgryd.com}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Regulations that grant a right to erasure push credit modelers toward machine unlearning, and a common design, SISA, shards the training data so that deleting a record retrains only one shard. We show on public credit data that this sharded design is miscalibrated by construction, before any deletion. On Taiwan credit, expected calibration error (ECE) rises from 0.021 for a single model to 0.053 for the sharded ensemble, while the deletion operation itself adds 0.002; on Give Me Some Credit the split adds 0.0066 and deletion 0.0001. A controlled decomposition and a shard-count sweep attribute the damage to averaging shard probabilities, which is underconfident and worsens with shard count (the gap to a single model reaches 0.049 at twenty shards), consistent with known ensemble-calibration theory. A formal Spiegelhalter test overwhelmingly rejects calibration for the sharded model ($p < 10^{-12}$) and does not reject it after recalibration. A post-hoc recalibration fitted only on surviving data restores ECE to the single-model level (Taiwan 0.016, indistinguishable from a full retrain under a Holm-corrected bootstrap, $p = 0.32$) and, because it reads no deleted record, cannot weaken unlearning: a 64-shadow likelihood-ratio attack that recovers deleted rows at 6.7\% true-positive rate at 0.1\% false-positive rate on the undefended model drops to chance after unlearning and stays at chance after the fix. Across six calibration maps, isotonic regression and Venn--Abers are strongest, with Venn--Abers about twice as accurate when the surviving calibration set is small. The sharded design saves time only for a few deletions; beyond that a full retrain is faster at this scale. The harm is in the probability values that set risk-based pricing, IFRS-9 provisioning and Basel capital, not in accept-reject decisions, which the miscalibration leaves almost unchanged. Code, data and per-run results are released.
+\end{abstract}
+
+\section{Introduction}
+
+A bank that trains a credit model on a customer's records may be required to remove that customer's influence on request, under GDPR Article~17 or India's DPDP Act. Retraining the whole model for every request is expensive, so the field has turned to machine unlearning, and in particular to SISA \citep{bourtoule2021}, for sharded, isolated, sliced and aggregated training, which splits the training data into disjoint shards, trains one model per shard, and predicts by averaging the shard outputs. Deleting a record then retrains only the one shard that held it. SISA is attractive because its unlearning is exact: with fixed seeds, retraining the affected shard reproduces the model that would have been trained had the record never been present.
+
+Credit models carry a second obligation that is in tension with the first. The Basel internal ratings-based (IRB) approach and the IFRS-9 accounting standard require that a model's probability of default is \emph{calibrated}: a stated 3\% default probability must correspond to roughly a 3\% realized rate, and this property is audited and feeds regulatory capital and loss provisioning. This paper asks whether the unlearning shortcut damages the calibration that prudential rules demand, and if so, whether the damage can be repaired cheaply and without reopening the erasure question.
+
+The damage comes from the sharded \emph{architecture}, not from the deletion. A recalibration fitted only on retained data removes it at low cost and leaves the unlearning guarantee in place. We measure this across five public credit and fraud datasets, give a short argument for the mechanism that a shard-count sweep confirms, and audit the fix with a modern membership-inference attack.
+
+\paragraph{Our contributions are:}
+\begin{itemize}
+  \item \textbf{A measurement.} On well-calibrated single-model baselines (Taiwan credit, Give Me Some Credit), the sharded model's ECE is two to three times the single-model value, and a formal Spiegelhalter calibration test overwhelmingly rejects the sharded model and does not reject it after recalibration.
+  \item \textbf{A decomposition.} A controlled experiment separates the effect of sharding from the effect of deleting. Sharding adds 0.032 ECE on Taiwan and 0.0066 on Give Me Some Credit; the deletion operation adds 0.002 and 0.0001. The break is a property of the architecture adopted for cheap unlearning, present before any record is removed.
+  \item \textbf{A mechanism.} Averaging shard probabilities is underconfident, and the underconfidence grows with shard count. We give a short argument, confirm it with a shard-count sweep (the break, the gap in ECE to the single model, reaches 0.049 at twenty shards on Taiwan) and with a controlled simulation, and note it is consistent with the established ensemble-calibration literature \citep{wu2021ensemble, rahaman2021uncertainty}.
+  \item \textbf{A fix and a guarantee.} A single monotone recalibration fitted on surviving data restores gold-level calibration at every shard count, and is statistically indistinguishable from recalibrating a full retrain. Because it reads no deleted record, a data-processing argument shows it cannot weaken unlearning, which a 64-shadow likelihood-ratio attack confirms at low false-positive rates.
+  \item \textbf{A calibrator comparison.} Across six maps (isotonic, Platt, temperature, beta, spline, Venn--Abers), isotonic and Venn--Abers are strongest; Venn--Abers is about twice as accurate when the surviving calibration set is small, which matters under repeated deletion.
+  \item \textbf{Cost and impact.} We measure where the sharded design is actually faster (only a few deletions at this scale) and translate the calibration break into the regulated quantities it distorts, pricing, provisioning and capital, showing the harm is in probability values rather than in accept-reject decisions.
+  \item \textbf{Negative results} that we think are useful: a learned combiner over shard logits (shard-stacking) was worse than a plain monotone map and was dropped; multicalibration did not beat the global monotone fix on the worst subgroup, so the cheap global fix suffices; and on extreme class imbalance (fraud) the single-model baseline is itself poorly calibrated while the sharded ensemble improves both ranking and calibration, so the break does not appear there.
+\end{itemize}
+
+\paragraph{Scope of the novelty claim.} A web search in December 2026 (arXiv, SSRN and general search) found no prior work that connects erasure-driven retraining or sharded unlearning to probability-of-default calibration, nor a recalibration fix for it. The closest work studies calibration after unlearning in language models \citep{unlearn_llm_calib}, with no fix, no tabular or financial setting, and no privacy analysis. The search was not exhaustive, and we would welcome pointers to work we missed. We do not claim a new calibration method: isotonic regression and the other maps are standard. The contribution is the problem, the measurement and decomposition, and the privacy guarantee of the fix in this setting.
+
+\section{Related work}
+
+\paragraph{Machine unlearning.} SISA \citep{bourtoule2021} is the sharded retraining framework we study. Faster exact or approximate unlearners exist for specific model classes, including gradient-boosted trees \citep{deltaboost} and random forests \citep{dynfrs}, and approximate neural unlearning by fine-tuning or gradient ascent. This literature optimizes accuracy and forgetting speed; it does not report calibration. Calibration after unlearning has been examined only for language models \citep{unlearn_llm_calib}, extending the reliability-paradox analysis of \citet{bihani2024reliability}; both measure ECE and related scores but propose no fix and do not study tabular or financial models.
+
+\paragraph{Ensemble calibration.} That averaging member probabilities yields an underconfident ensemble, and that members should be calibrated after averaging rather than before, is established for deep ensembles \citep{wu2021ensemble, rahaman2021uncertainty}. Our mechanism is this effect applied to SISA shards; our novelty is the connection to unlearning and the demonstration that in this setting isotonic and Venn--Abers outperform the temperature scaling that literature recommends.
+
+\paragraph{Calibration methods.} We use Platt scaling \citep{platt1999}, temperature scaling \citep{guo2017}, isotonic regression \citep{zadrozny2002}, beta calibration \citep{kull2017beta}, spline calibration \citep{gupta2021spline} and Venn--Abers predictors \citep{vovk2014venn}. For subgroups we use multicalibration, specifically the HKRR algorithm of \citet{hebert2018multicalibration}, through an established implementation \citep{hansen2024multicalibration}.
+
+\paragraph{Privacy auditing.} We measure forgetting with the likelihood-ratio membership-inference attack (LiRA) \citep{carlini2022lira}, which is the current worst-case standard and reports true-positive rate at low false-positive rate rather than AUC alone.
+
+\paragraph{Regulation.} The tension we address is between a right to erasure and prudential calibration requirements. Automated credit scoring falls under GDPR Article~22 \citep{schufa2023}, erasure applies to the trained model and not only the training set \citep{cnil_erasure}, and Basel IRB treats the probability of default as the regulated quantity for capital and provisioning. Prior work on complying with erasure while preserving business value \citep{gdpr_business_value} does not address calibration.
+
+\section{Setup}
+
+\paragraph{Datasets.} We use five public datasets (Table~\ref{tab:data}): three credit-default or credit-approval tasks, one large delinquency task, and one highly imbalanced fraud task. The two largest and best-calibrated single-model tasks, Taiwan credit and Give Me Some Credit (GMSC), are the main setting; the smaller sets and fraud are reported for breadth and for the regimes where the effect does or does not appear.
+
+\begin{table}[t]
+\centering
+\caption{Datasets. Rows are after cleaning. ``Protected'' is a demographic attribute used only for the subgroup analysis.}
+\label{tab:data}
+\small
+\begin{tabular}{llrll}
+\toprule
+Name & Source & Rows & Task & Protected \\
+\midrule
+Taiwan   & UCI 350        & 30,000  & default next month & sex \\
+GMSC     & OpenML 45577   & 150,000 & 90-day delinquency & none \\
+German   & OpenML 31      & 1,000   & credit risk        & none \\
+Australian & OpenML 29    & 690     & credit approval    & none \\
+Fraud    & OpenML 1597    & 284,807 & card fraud         & none \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Models and unlearning.} Each dataset is split into train, calibration, test and audit folds. The base learner is a histogram gradient-boosted classifier. SISA trains $K=10$ shard models by default (we sweep $K$ in Section~\ref{sec:break}) and predicts the mean shard probability. To unlearn a set of records, we mark them deleted and retrain, with the shard's fixed seed, only the shards that held them; with fixed seeds this reproduces exact retraining. The gold baseline is a full retrain on the surviving data. A single-model baseline trains one model on all data and is used only to separate the effect of sharding from the effect of deletion.
+
+\paragraph{Metrics.} Calibration is measured by expected calibration error (ECE, fifteen equal-width bins), adaptive ECE (equal-mass bins, as a check against binning artifacts), and the Spiegelhalter calibration $z$-test, which gives a formal $p$-value for the null that the model is calibrated. We also report the Brier score, AUC (to confirm ranking is preserved), and a decision-flip rate at a fixed threshold. Privacy is measured by LiRA with 64 shadow models, reported as AUC and as true-positive rate at 1\% and 0.1\% false-positive rate. Unless stated, results are means over ten seeds with 95\% bootstrap intervals, and families of comparisons use Holm correction.
+
+\section{The calibration break}
+\label{sec:break}
+
+\paragraph{Sharding, not deletion.} Table~\ref{tab:control} decomposes the break. A single model and a full retrain are both well calibrated (Taiwan ECE 0.021, GMSC 0.0047). Building the sharded ensemble raises ECE to 0.053 on Taiwan and 0.011 on GMSC before any deletion. Performing the unlearning then adds almost nothing: 0.002 on Taiwan and 0.0001 on GMSC. The damage is a property of the sharded architecture adopted for cheap unlearning, not of the deletion operation. The honest statement is therefore not that unlearning breaks calibration, but that the sharded design chosen to make unlearning cheap is miscalibrated before any deletion.
+
+\begin{table}[t]
+\centering
+\caption{Decomposing the break (ECE, mean over ten seeds). ``Sharding'' is the sharded ensemble minus the single model; ``Deletion'' is the unlearned ensemble minus the sharded ensemble. Sharding dominates; deletion is near zero.}
+\label{tab:control}
+\small
+\begin{tabular}{lrr}
+\toprule
+ & Taiwan & GMSC \\
+\midrule
+Single model            & 0.0209 & 0.0046 \\
+Full retrain (gold)     & 0.0213 & 0.0047 \\
+Sharded, before delete  & 0.0529 & 0.0111 \\
+Sharded, after delete   & 0.0545 & 0.0113 \\
+\midrule
+Effect of sharding      & $+0.0321$ & $+0.0066$ \\
+Effect of deletion      & $+0.0016$ & $+0.0001$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Significance.} Over ten seeds with Holm correction (Table~\ref{tab:rigor}), the sharded-minus-gold ECE gap is significant on both datasets (Taiwan $+0.0279$, $[0.0176, 0.0378]$, $p < 0.001$; GMSC $+0.0055$, $[0.0028, 0.0077]$, $p = 0.003$), while the Brier score gap is not, so the damage is specific to calibration and not to overall accuracy, and AUC is unchanged (Appendix~\ref{app:main}). A formal Spiegelhalter test overwhelmingly rejects calibration for the sharded model ($p = 2 \times 10^{-33}$ on Taiwan, $2 \times 10^{-13}$ on GMSC), and does not reject it after recalibration (Section~\ref{sec:robust}); adaptive ECE agrees with ECE, so the finding is not a binning artifact.
+
+\paragraph{Mechanism.} Averaging shard probabilities is underconfident. Model each shard as estimating the same true log-odds $\ell(x)$ with independent zero-mean logit noise, $p_k(x) = \sigma(\ell(x) + \epsilon_k)$. Since $\sigma$ is concave for $\ell > 0$ and convex for $\ell < 0$, Jensen's inequality gives $\mathbb{E}[\sigma(\ell + \epsilon)] < \sigma(\ell)$ above the midpoint and $> \sigma(\ell)$ below it, so the averaged probability is pulled toward 0.5, and the pull widens with the noise variance. Smaller shards are noisier, so the effect grows with shard count $K$. Figure~\ref{fig:mechanism} confirms the prediction: the break (the gap in ECE to the single model) rises with $K$, reaching 0.049 at $K = 20$ on Taiwan (an ECE of 0.069) and 0.029 at $K = 50$ on GMSC, and a controlled simulation with known log-odds reproduces both the direction and the magnitude. The recalibrated model (dashed) tracks the single-model line at every $K$, because the distortion is a monotone shrinkage and a monotone map inverts it.
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}{0.49\textwidth}
+  \includegraphics[width=\linewidth]{../results/figures/taiwan_mechanism.png}
+  \caption{Taiwan}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.49\textwidth}
+  \includegraphics[width=\linewidth]{../results/figures/gmsc_mechanism.png}
+  \caption{GMSC}
+\end{subfigure}
+\caption{Calibration error against shard count $K$. The sharded ensemble (solid) worsens as $K$ grows; the full retrain is flat; the recalibrated sharded model (dashed) stays at gold level at every $K$.}
+\label{fig:mechanism}
+\end{figure}
+
+\section{The fix}
+\label{sec:fix}
+
+\paragraph{Recalibration on survivors.} We fit a monotone calibration map on the surviving calibration fold and apply it to the sharded model's output. Table~\ref{tab:rigor} shows that the recalibrated sharded model is statistically indistinguishable from a full retrain on both datasets (Taiwan gap $-0.0088$, Holm $p = 0.32$; GMSC gap $-0.0002$, Holm $p = 1.0$). Figure~\ref{fig:reliability} shows the same result as a reliability diagram: the sharded curve bows below the diagonal (underconfident), and the recalibrated curve returns to it.
+
+\begin{table}[t]
+\centering
+\caption{Paired differences against the full retrain (ten seeds, 95\% bootstrap interval, Holm-adjusted $p$ within each dataset). The sharded model is miscalibrated; after recalibration it is indistinguishable from a full retrain; the Brier gap is never significant.}
+\label{tab:rigor}
+\small
+\begin{tabular}{llrrrc}
+\toprule
+Dataset & Comparison & Diff. & \multicolumn{2}{c}{95\% interval} & $p$ (Holm) \\
+\midrule
+Taiwan & ECE, sharded $-$ gold          & $+0.0279$ & $0.0176$ & $0.0378$ & $<0.001$ \\
+Taiwan & ECE, sharded$+$recal $-$ gold  & $-0.0088$ & $-0.0207$ & $0.0041$ & $0.32$ \\
+Taiwan & Brier, sharded $-$ gold        & $+0.0006$ & $-0.0011$ & $0.0022$ & $0.47$ \\
+GMSC   & ECE, sharded $-$ gold          & $+0.0055$ & $0.0028$ & $0.0077$ & $0.003$ \\
+GMSC   & ECE, sharded$+$recal $-$ gold  & $-0.0002$ & $-0.0021$ & $0.0018$ & $1.0$ \\
+GMSC   & Brier, sharded $-$ gold        & $-0.0002$ & $-0.0005$ & $0.0001$ & $0.55$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}{0.49\textwidth}
+  \includegraphics[width=\linewidth]{../results/figures/taiwan_reliability.png}
+  \caption{Taiwan}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.49\textwidth}
+  \includegraphics[width=\linewidth]{../results/figures/gmsc_reliability.png}
+  \caption{GMSC}
+\end{subfigure}
+\caption{Reliability diagrams. The sharded model sits below the diagonal (underconfident); recalibration returns it to the diagonal, matching the full retrain.}
+\label{fig:reliability}
+\end{figure}
+
+\paragraph{Which calibrator.} Table~\ref{tab:calibrators} compares six maps on Taiwan, applied to both the sharded model and, as a fair control, to the full retrain. Isotonic regression and Venn--Abers cut ECE by about 72\%; temperature scaling is weakest and can worsen calibration here, even though it is the method the ensemble-calibration literature recommends. Recalibrating the unlearned model matches recalibrating a full retrain to within noise (isotonic gap to gold$+$isotonic $+0.0015$ for fine-tune and $-0.0016$ for gradient-ascent unlearning), so unlearning plus recalibration matches retraining plus recalibration, far more cheaply.
+
+\begin{table}[t]
+\centering
+\caption{Calibrators on Taiwan (ECE, ten seeds), applied to the full retrain and to two neural unlearning variants. Isotonic and Venn--Abers are strongest; temperature is weakest.}
+\label{tab:calibrators}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Calibrator & Gold & Fine-tune unlearn & Grad-ascent unlearn \\
+\midrule
+Isotonic     & 0.0163 & 0.0178 & 0.0146 \\
+Venn--Abers  & 0.0159 & 0.0173 & 0.0143 \\
+Spline       & 0.0191 & 0.0176 & 0.0186 \\
+Beta         & 0.0253 & 0.0252 & 0.0241 \\
+Platt        & 0.0272 & 0.0268 & 0.0242 \\
+Temperature  & 0.0541 & 0.0560 & 0.0581 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Small calibration sets.} Under repeated deletion the surviving calibration fold shrinks. Venn--Abers degrades more gracefully than isotonic: at 50 calibration points its ECE on Taiwan is 0.043 against isotonic's 0.090, about twice as accurate, and the two converge as the fold grows (Appendix~\ref{app:calibsize}). The deployment rule is to use isotonic by default and Venn--Abers when the surviving calibration set is small.
+
+\section{Privacy}
+
+The fix must not undo the forgetting it accompanies. Fitting the recalibrator on surviving data only is a post-processing of the unlearned model that reads no deleted record, so by the data-processing inequality it cannot increase any adversary's advantage against the forgotten set. Table~\ref{tab:privacy} confirms this with a 64-shadow LiRA attack reported at low false-positive rates, where membership leakage is most dangerous. On Taiwan the undefended model leaks: the attack reaches 6.7\% true-positive rate at 0.1\% false-positive rate, 67 times chance. After unlearning, and equally after unlearning plus recalibration, the attack falls to chance at every operating point. The fix is privacy-safe at the worst-case standard, not only in AUC.
+
+\begin{table}[t]
+\centering
+\caption{LiRA membership-inference attack on forgotten records (64 shadows). The base model leaks at low false-positive rates; unlearning removes the leakage and recalibration does not restore it.}
+\label{tab:privacy}
+\small
+\begin{tabular}{llrrr}
+\toprule
+Dataset & Model & AUC & TPR @1\% FPR & TPR @0.1\% FPR \\
+\midrule
+Taiwan & Base (no unlearning)       & 0.710 & 0.108 & 0.067 \\
+Taiwan & Full retrain               & 0.516 & 0.009 & 0.001 \\
+Taiwan & Sharded unlearn            & 0.507 & 0.010 & 0.001 \\
+Taiwan & Sharded unlearn $+$ recal  & 0.512 & 0.006 & 0.000 \\
+\midrule
+GMSC & Base (no unlearning)         & 0.563 & 0.034 & 0.011 \\
+GMSC & Full retrain                 & 0.504 & 0.013 & 0.002 \\
+GMSC & Sharded unlearn              & 0.503 & 0.008 & 0.001 \\
+GMSC & Sharded unlearn $+$ recal    & 0.493 & 0.012 & 0.001 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Robustness and subgroups}
+\label{sec:robust}
+
+\paragraph{Formal test and decision flips.} Table~\ref{tab:robust} reports a formal calibration test and a decision-flip rate. The Spiegelhalter test rejects calibration for the sharded model on both datasets and does not reject it for the recalibrated model; adaptive ECE agrees with ECE, ruling out a binning artifact. The decision-flip rate is the fraction of accept-reject decisions at a fixed threshold that differ from the full retrain. It is about 5.5\% on Taiwan for both the sharded model and the recalibrated one, so recalibration does not change which decisions are made. The miscalibration is a monotone shrinkage that preserves ranking, so it moves few decisions; its harm is in the probability values, not in the accept-reject frontier (Section~\ref{sec:impact}).
+
+\begin{table}[t]
+\centering
+\caption{Robustness metrics (ten seeds). The Spiegelhalter test rejects the sharded model and accepts the recalibrated one; adaptive ECE tracks ECE; recalibration does not change the decision-flip rate against the full retrain.}
+\label{tab:robust}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Dataset & Model & ECE & Adaptive ECE & Calib.\ $p$ & Decision flips \\
+\midrule
+Taiwan & Full retrain              & 0.0213 & 0.0207 & 0.042 & 0.0\% \\
+Taiwan & Sharded unlearn           & 0.0545 & 0.0523 & $<10^{-30}$ & 5.5\% \\
+Taiwan & Sharded unlearn $+$ recal & 0.0159 & 0.0177 & 0.44 & 5.3\% \\
+\midrule
+GMSC & Full retrain                & 0.0047 & 0.0049 & 0.24 & 0.0\% \\
+GMSC & Sharded unlearn             & 0.0113 & 0.0100 & $<10^{-12}$ & 1.5\% \\
+GMSC & Sharded unlearn $+$ recal   & 0.0057 & 0.0054 & 0.15 & 1.5\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Adversarial deletion and streams.} The fix holds when the deletion is adversarial rather than random. Deleting the highest-loss records raises everyone's ECE, including the full retrain's, but the recalibrated sharded model stays near 0.017; deleting along the protected attribute behaves like random deletion (Appendix~\ref{app:adversarial}). Across a stream of ten deletion rounds the break persists but is bounded, and re-applying the fix each round holds calibration at gold level continuously. The break is also flat across deletion fractions from 0.5\% to 20\% (Appendix~\ref{app:dose}), as the sharding account predicts, since the amount deleted is not what drives it.
+
+\paragraph{Subgroups.} On Taiwan the global monotone fix also improves the worst demographic subgroup: worst-group ECE falls from 0.113 (sharded) to 0.085 (recalibrated), below the full retrain's 0.105. Applying multicalibration (HKRR) instead did not beat the global fix (0.126), so for this failure, which is a scale distortion shared across subgroups rather than a subgroup-specific bias, the cheap global map is sufficient and the specialized method is not needed.
+
+\section{Cost: when the sharded design is actually faster}
+
+The premise of SISA is that unlearning is cheaper than retraining. At the data scale of a single lender's model this holds only for very small deletions. Table~\ref{tab:cost} reports wall-clock speedups. Deleting one record is 1.4 to 4.6 times faster than a full retrain, with the larger speedups on larger data, but by three to ten deletions a full retrain is already faster, because a batch of deletions touches most shards and retraining a shard is not much cheaper than retraining the whole small model. The operational reading is that sharded unlearning pays off for rare single deletions on larger books, and that for routine batches a cheap full retrain plus the recalibration step is both faster and better calibrated.
+
+\begin{table}[t]
+\centering
+\caption{Speedup of sharded unlearning over a full retrain, by number of deleted records (ratio $>1$ means unlearning is faster).}
+\label{tab:cost}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Deletions & Taiwan & GMSC & Fraud \\
+\midrule
+1    & 1.45 & 1.92 & 4.58 \\
+3    & 0.47 & 0.81 & 1.50 \\
+10   & 0.22 & 0.35 & 0.69 \\
+100  & 0.14 & 0.19 & 0.42 \\
+1000 & 0.14 & 0.19 & 0.37 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Economic and regulatory impact}
+\label{sec:impact}
+
+\paragraph{The tension.} Erasure law (GDPR Article~17, DPDP) and prudential law (Basel IRB, IFRS-9) pull in opposite directions: the first requires removing a customer's influence, and the common shortcut for doing so cheaply damages exactly the calibration the second requires. The fix resolves the tension because it restores calibration using only retained data, so a bank can honor erasure and stay calibrated at once, and can document the fix as a single auditable monotone map rather than a change to the training pipeline.
+
+\paragraph{Where the harm falls.} The regulated quantity is the probability of default, which sets risk-based pricing, IFRS-9 provisioning and Basel capital through the magnitude of the probability, not its rank. Because the break is a monotone shrinkage, it barely moves accept-reject decisions (Table~\ref{tab:robust}) but systematically overstates risk for safe borrowers and understates it for risky ones, overpricing good exposures and under-reserving against bad ones. Under the expected-loss identity, expected loss is the probability of default times loss given default times exposure at default ($\mathrm{EL} = \mathrm{PD} \times \mathrm{LGD} \times \mathrm{EAD}$), so a calibration gap of $\ece$ mis-states expected loss by about $\ece \times \mathrm{LGD} \times \mathrm{EAD}$ per loan. With the Basel foundation $\mathrm{LGD} = 0.45$ and an average $\mathrm{EAD} = 10{,}000$, the high-shard break translates to roughly \$130 per loan at the GMSC 50-shard break and \$220 at the Taiwan 20-shard break, which over a 100,000-loan book is \$13 to \$22 million of mis-stated expected loss that the fix removes. These dollar figures are an order-of-magnitude illustration under the stated assumptions, not a measured loss; the ECE values are measured.
+
+\section{Discussion}
+
+A design adopted to satisfy one regulation can silently violate another, and the violation can be invisible to the usual accuracy and privacy checks: AUC is unchanged, the forgetting is genuine, and only calibration moves. The diagnosis matters, because the break is architectural, and attributing it to the deletion would misdirect both the explanation and the fix. The fix itself is not a new method but a correctly chosen standard one, and its value here is that it is provably compatible with the erasure guarantee it accompanies. The practical lesson for a regulated modeler is to recalibrate on surviving data after any sharded unlearning, to prefer Venn--Abers when the surviving calibration set is small, and to reserve sharded unlearning for rare single deletions where it is actually cheaper than a recalibrated full retrain.
+
+\section{Limitations}
+
+We study one unlearning architecture (SISA) and one base learner family (gradient-boosted trees), with a neural check on the calibrators; other structured unlearners may share the averaging effect but we did not test them. The strong, significant break appears on the two large, well-calibrated single-model datasets. On the smallest datasets the picture is mixed: the German single-model baseline is itself miscalibrated from overfitting, and on Australian (690 rows) the break appears but the fix only partly restores it. On extreme fraud imbalance the sharded ensemble improves ranking and the break does not appear. The effect is therefore a property of the well-calibrated regime. The dollar figures are illustrative under stated LGD and EAD assumptions. The subgroup analysis uses the one dataset with a usable protected attribute. The datasets are public benchmarks, not a bank's book, and results are not financial advice.
+
+\section{Reproducibility}
+\label{sec:repro}
+
+Code, cached public data and per-run results are released at \url{https://github.com/<to-be-published>/finunlearn}. The repository builds every table and figure in this paper from the raw datasets: the SISA implementation and shard-level unlearning, the recalibration maps, the LiRA audit with 64 shadows, the control decomposition, the shard-count sweep and simulation, the calibrator comparison, the robustness and subgroup analyses, the cost measurements, and the dose-response and stream experiments, each with fixed seeds, bootstrap intervals and Holm correction. The README lists the script behind each table.
+
+\begin{thebibliography}{99}
+\small
+\bibitem[Bihani and Rayz(2024)]{bihani2024reliability} G.~Bihani and J.~Rayz. The reliability paradox: exploring how shortcut learning undermines language model calibration. arXiv:2412.15269, 2024.
+\bibitem[Bourtoule et al.(2021)]{bourtoule2021} L.~Bourtoule, V.~Chandrasekaran, C.~A. Choquette-Choo, H.~Jia, A.~Travers, B.~Zhang, D.~Lie, and N.~Papernot. Machine unlearning. \emph{IEEE Symposium on Security and Privacy}, 2021.
+\bibitem[Carlini et al.(2022)]{carlini2022lira} N.~Carlini, S.~Chien, M.~Nasr, S.~Song, A.~Terzis, and F.~Tram\`er. Membership inference attacks from first principles. \emph{IEEE Symposium on Security and Privacy}, 2022.
+\bibitem[CNIL(2024)]{cnil_erasure} Commission Nationale de l'Informatique et des Libert\'es. Ensuring and facilitating the exercise of data subjects' rights (AI and the GDPR). 2024.
+\bibitem[CJEU(2023)]{schufa2023} Court of Justice of the European Union. SCHUFA Holding and others (C-634/21). 2023.
+\bibitem[Guo et al.(2017)]{guo2017} C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q. Weinberger. On calibration of modern neural networks. \emph{ICML}, 2017.
+\bibitem[Gupta et al.(2021)]{gupta2021spline} K.~Gupta, A.~Rahimi, T.~Ajanthan, T.~Mensink, C.~Sminchisescu, and R.~Hartley. Calibration of neural networks using splines. \emph{ICLR}, 2021.
+\bibitem[Hansen et al.(2024)]{hansen2024multicalibration} D.~Hansen, S.~Devic, P.~Nakkiran, and V.~Sharan. When is multicalibration post-processing necessary? \emph{NeurIPS}, 2024. arXiv:2406.06487.
+\bibitem[H\'ebert-Johnson et al.(2018)]{hebert2018multicalibration} U.~H\'ebert-Johnson, M.~P. Kim, O.~Reingold, and G.~N. Rothblum. Multicalibration: calibration for the (computationally-identifiable) masses. \emph{ICML}, 2018.
+\bibitem[Kull et al.(2017)]{kull2017beta} M.~Kull, T.~Silva Filho, and P.~Flach. Beta calibration. \emph{AISTATS}, 2017.
+\bibitem[Platt(1999)]{platt1999} J.~Platt. Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods. \emph{Advances in Large Margin Classifiers}, 1999.
+\bibitem[Rahaman and Thiery(2021)]{rahaman2021uncertainty} R.~Rahaman and A.~H. Thiery. Uncertainty quantification and deep ensembles. \emph{NeurIPS}, 2021.
+\bibitem[Shukla and Modi(2026)]{unlearn_llm_calib} D.~Shukla and A.~Modi. Calibration vs decision making: revisiting the reliability paradox in unlearned language models. \emph{ACL 2026 Student Research Workshop}, pages 1152--1168. arXiv:2605.20915.
+\bibitem[Vovk et al.(2015)]{vovk2014venn} V.~Vovk, I.~Petej, and V.~Fedorova. Large-scale probabilistic predictors with and without guarantees of validity (Venn--Abers). \emph{NeurIPS}, 2015.
+\bibitem[Wang et al.(2025)]{dynfrs} S.~Wang, Z.~Shen, X.~Qiao, T.~Zhang, and M.~Zhang. DynFrs: an efficient framework for machine unlearning in random forest. \emph{ICLR}, 2025. arXiv:2410.01588.
+\bibitem[Wu and Gales(2021)]{wu2021ensemble} X.~Wu and M.~Gales. Should ensemble members be calibrated? arXiv:2101.05397, 2021.
+\bibitem[Wu et al.(2023)]{deltaboost} Z.~Wu, J.~Zhu, Q.~Li, and B.~He. DeltaBoost: gradient boosting decision trees with efficient machine unlearning. \emph{Proceedings of the ACM on Management of Data (SIGMOD)}, 1(2):1--26, 2023.
+\bibitem[Yang et al.(2024)]{gdpr_business_value} Y.~Yang, X.~Han, Y.~Chai, R.~Ebrahimi, R.~Behnia, and B.~Padmanabhan. From machine learning to machine unlearning: complying with GDPR's right to be forgotten while maintaining business value of predictive models. arXiv:2411.17126, 2024.
+\bibitem[Zadrozny and Elkan(2002)]{zadrozny2002} B.~Zadrozny and C.~Elkan. Transforming classifier scores into accurate multiclass probability estimates (isotonic). \emph{KDD}, 2002.
+\end{thebibliography}
+
+\appendix
+
+\section{Per-dataset summary}
+\label{app:main}
+
+Table~\ref{tab:permain} gives AUC, ECE and a membership-inference screen for each dataset. AUC is unchanged by unlearning and the fix, confirming the damage is calibration-specific. On German the single-model baseline is itself miscalibrated from overfitting small data (gold ECE 0.159), so the sharded model is not worse there. Australian is a small, noisy set (690 rows) where the break does appear and the recalibration only partly restores it (sharded 0.218, recalibrated 0.160, against gold 0.130). On fraud the sharded ensemble improves ranking (AUC 0.98) and the fix still gives the best ECE.
+
+\begin{table}[H]
+\centering
+\caption{Per-dataset AUC and ECE (full retrain, sharded unlearn, sharded unlearn $+$ recalibration). The MIA column is a cheap loss-threshold screen computed on every dataset; the worst-case LiRA audit (Table~\ref{tab:privacy}) was run on the two main datasets. On the small datasets the screen shows unlearning removing a membership signal that is present before deletion.}
+\label{tab:permain}
+\small
+\begin{tabular}{llrrr}
+\toprule
+Dataset & Model & AUC & ECE & MIA AUC \\
+\midrule
+Taiwan & Full retrain & 0.775 & 0.0264 & 0.519 \\
+Taiwan & Sharded unlearn & 0.784 & 0.0526 & 0.519 \\
+Taiwan & Sharded $+$ recal & 0.783 & 0.0139 & 0.520 \\
+GMSC & Full retrain & 0.854 & 0.0046 & 0.484 \\
+GMSC & Sharded unlearn & 0.854 & 0.0107 & 0.484 \\
+GMSC & Sharded $+$ recal & 0.854 & 0.0043 & 0.484 \\
+German & Full retrain & 0.750 & 0.159 & 0.569 \\
+German & Sharded unlearn & 0.728 & 0.052 & 0.525 \\
+German & Sharded $+$ recal & 0.730 & 0.086 & 0.525 \\
+Australian & Full retrain & 0.920 & 0.130 & 0.508 \\
+Australian & Sharded unlearn & 0.888 & 0.218 & 0.522 \\
+Australian & Sharded $+$ recal & 0.884 & 0.160 & 0.532 \\
+Fraud & Full retrain & 0.823 & 0.0048 & 0.501 \\
+Fraud & Sharded unlearn & 0.976 & 0.0035 & 0.505 \\
+Fraud & Sharded $+$ recal & 0.988 & 0.0002 & 0.502 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Calibration-set size}
+\label{app:calibsize}
+
+Table~\ref{tab:calibsize} reports ECE against the number of surviving calibration points. Venn--Abers is about twice as accurate as isotonic at 50 points and the two converge as the fold grows.
+
+\begin{table}[H]
+\centering
+\caption{ECE against calibration-set size (Taiwan and German).}
+\label{tab:calibsize}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Dataset & Calib.\ points & Isotonic & Venn--Abers \\
+\midrule
+Taiwan & 50 & 0.090 & 0.043 \\
+Taiwan & 100 & 0.058 & 0.051 \\
+Taiwan & 200 & 0.044 & 0.040 \\
+Taiwan & 500 & 0.032 & 0.035 \\
+Taiwan & 1000 & 0.022 & 0.023 \\
+Taiwan & 4499 & 0.016 & 0.017 \\
+German & 50 & 0.099 & 0.092 \\
+German & 100 & 0.088 & 0.074 \\
+German & 149 & 0.071 & 0.055 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Dose-response}
+\label{app:dose}
+
+Table~\ref{tab:dose} shows the break is flat across deletion fractions, as the sharding account predicts.
+
+\begin{table}[H]
+\centering
+\caption{Break (sharded $-$ gold ECE) against deletion fraction.}
+\label{tab:dose}
+\small
+\begin{tabular}{lrr}
+\toprule
+Deletion fraction & Taiwan & GMSC \\
+\midrule
+0.5\% & 0.032 & 0.0065 \\
+1\%   & 0.031 & 0.0063 \\
+5\%   & 0.033 & 0.0073 \\
+10\%  & 0.035 & 0.0076 \\
+20\%  & 0.037 & 0.0087 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Adversarial deletion}
+\label{app:adversarial}
+
+Table~\ref{tab:adversarial} reports the break under random, hardest-case and group-skewed deletion. Hardest-case deletion raises every model's ECE, including the full retrain's, but the recalibrated sharded model stays near 0.017.
+
+\begin{table}[H]
+\centering
+\caption{Taiwan ECE under three deletion strategies.}
+\label{tab:adversarial}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Strategy & Full retrain & Sharded & Sharded $+$ recal \\
+\midrule
+Random      & 0.019 & 0.053 & 0.015 \\
+Hardest     & 0.064 & 0.095 & 0.017 \\
+Group-skew  & 0.021 & 0.054 & 0.014 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
